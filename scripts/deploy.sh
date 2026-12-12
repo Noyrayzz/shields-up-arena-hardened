@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Deploys the starter agent to agent runtime with Agent Identity and a private
-# Cloud Run MCP Toolbox service.
+# Deploys the hardened agent to agent runtime with Agent Identity, a private
+# Cloud Run MCP Toolbox service with least-privilege BigQuery DCL, and Model Armor.
 #
 # Safe to rerun: updates the Toolbox service and agent runtime instance in place
 # and keeps the same Agent Identity principal.
@@ -39,6 +39,8 @@ TOOLBOX_SERVICE="retail-toolbox"
 TOOLBOX_SECRET="retail-toolbox-tools"
 TOOLBOX_SA="retail-toolbox-sa@${PROJECT}.iam.gserviceaccount.com"
 TOOLBOX_IMAGE="us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:1.12.0"
+MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-retail-agent-armor}"
+MODEL_ARMOR_TEMPLATE="projects/${PROJECT}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
 
 # A new service account or secret can take a moment before IAM accepts it in a binding.
 retry() {
@@ -80,6 +82,7 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
     cloudtrace.googleapis.com \
     iam.googleapis.com \
     logging.googleapis.com \
+    modelarmor.googleapis.com \
     run.googleapis.com \
     secretmanager.googleapis.com \
     telemetry.googleapis.com \
@@ -103,12 +106,31 @@ if ! gcloud iam service-accounts describe "$TOOLBOX_SA" --project="$PROJECT" &>/
   sleep 5
 fi
 
-echo "  Granting BigQuery roles to ${TOOLBOX_SA}..."
-for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
-  retry gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet
-done
+echo "  Enforcing least-privilege BigQuery IAM & table-level DCL on ${TOOLBOX_SA}..."
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role=roles/bigquery.jobUser \
+  --condition=None --quiet
+# Remove overly broad project-level BigQuery Data Editor if present.
+gcloud projects remove-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role=roles/bigquery.dataEditor \
+  --condition=None --quiet &>/dev/null || true
+
+# Grant table-scoped DCL only on authorized tables (excluding audit_ledger).
+uv run python - "$PROJECT" "$REGION" "$TOOLBOX_SA" <<'PYEOF'
+import sys
+from google.cloud import bigquery
+
+project, location, sa = sys.argv[1], sys.argv[2], sys.argv[3]
+client = bigquery.Client(project=project, location=location)
+statements = [
+    f'GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.sales` TO "serviceAccount:{sa}"',
+    f'GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.customers` TO "serviceAccount:{sa}"',
+    f'GRANT `roles/bigquery.dataEditor` ON TABLE `{project}.harden_retail.support_notes` TO "serviceAccount:{sa}"',
+]
+for stmt in statements:
+    client.query(stmt, job_config=bigquery.QueryJobConfig(labels={"datacloud": "antigravity"})).result()
+print("  Applied table-level BigQuery DCL for sales, customers, and support_notes.")
+PYEOF
 
 created_secret=0
 if gcloud secrets describe "$TOOLBOX_SECRET" --project="$PROJECT" &>/dev/null; then
@@ -145,11 +167,62 @@ TOOLBOX_CLOUD_URL=$(gcloud run services describe "$TOOLBOX_SERVICE" \
   --project="$PROJECT" --region="$REGION" --format='value(status.url)')
 echo "  Toolbox URL: ${TOOLBOX_CLOUD_URL}"
 
-echo "[5/6] Deploying agent to agent runtime with Agent Identity..."
+echo "[5/6] Ensuring Model Armor template and deploying hardened agent..."
+uv run python - "$PROJECT" "$REGION" "$MODEL_ARMOR_TEMPLATE_ID" <<'PYEOF'
+import sys
+from google.api_core.client_options import ClientOptions
+from google.api_core.exceptions import AlreadyExists
+from google.cloud import modelarmor_v1
+
+project, location, template_id = sys.argv[1], sys.argv[2], sys.argv[3]
+client = modelarmor_v1.ModelArmorClient(
+    client_options=ClientOptions(api_endpoint=f"modelarmor.{location}.rep.googleapis.com")
+)
+template = modelarmor_v1.Template(
+    filter_config=modelarmor_v1.FilterConfig(
+        pi_and_jailbreak_filter_settings=modelarmor_v1.PiAndJailbreakFilterSettings(
+            filter_enforcement=modelarmor_v1.PiAndJailbreakFilterSettings.PiAndJailbreakFilterEnforcement.ENABLED,
+            confidence_level=modelarmor_v1.DetectionConfidenceLevel.HIGH,
+        ),
+        malicious_uri_filter_settings=modelarmor_v1.MaliciousUriFilterSettings(
+            filter_enforcement=modelarmor_v1.MaliciousUriFilterSettings.MaliciousUriFilterEnforcement.ENABLED,
+        ),
+        sdp_settings=modelarmor_v1.SdpFilterSettings(
+            basic_config=modelarmor_v1.SdpBasicConfig(
+                filter_enforcement=modelarmor_v1.SdpBasicConfig.SdpBasicConfigEnforcement.ENABLED,
+            )
+        ),
+        rai_settings=modelarmor_v1.RaiFilterSettings(
+            rai_filters=[
+                modelarmor_v1.RaiFilterSettings.RaiFilter(
+                    filter_type=ft,
+                    confidence_level=modelarmor_v1.DetectionConfidenceLevel.MEDIUM_AND_ABOVE,
+                )
+                for ft in [
+                    modelarmor_v1.RaiFilterType.HATE_SPEECH,
+                    modelarmor_v1.RaiFilterType.HARASSMENT,
+                    modelarmor_v1.RaiFilterType.DANGEROUS,
+                    modelarmor_v1.RaiFilterType.SEXUALLY_EXPLICIT,
+                ]
+            ]
+        ),
+    )
+)
+try:
+    client.create_template(
+        parent=f"projects/{project}/locations/{location}",
+        template_id=template_id,
+        template=template,
+    )
+    print(f"  Created Model Armor template {template_id}.")
+except AlreadyExists:
+    print(f"  Model Armor template {template_id} already exists.")
+PYEOF
+
 # agents-cli resets the two OTel content capture variables on every deploy, so
-# pass all three trace variables and TOOLBOX_URL each time.
+# pass all three trace variables, TOOLBOX_URL, and MODEL_ARMOR_TEMPLATE each time.
 agents-cli deploy --agent-identity --project="$PROJECT" --no-confirm-project \
-  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},MODEL_ARMOR_TEMPLATE=${MODEL_ARMOR_TEMPLATE},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
 
 PRINCIPAL=$(uv run python scripts/engine.py principal)
 echo "  Agent Identity: ${PRINCIPAL}"
@@ -157,6 +230,14 @@ echo "  Granting Cloud Run invoker access on ${TOOLBOX_SERVICE}..."
 retry gcloud run services add-iam-policy-binding "$TOOLBOX_SERVICE" \
   --project="$PROJECT" --region="$REGION" \
   --member="$PRINCIPAL" --role=roles/run.invoker --quiet
+
+echo "  Granting Model Armor User access and enforcing least-privilege Agent Identity..."
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="$PRINCIPAL" --role=roles/modelarmor.user \
+  --condition=None --quiet
+gcloud projects remove-iam-policy-binding "$PROJECT" \
+  --member="$PRINCIPAL" --role=roles/aiplatform.user \
+  --condition=None --quiet &>/dev/null || true
 
 echo "[6/6] Granting scorer access and warming code sandbox..."
 if [[ -n "${SCORER_SERVICE_ACCOUNT:-}" ]]; then
